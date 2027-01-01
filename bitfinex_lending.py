@@ -9,6 +9,8 @@ Bitfinex 自动放贷脚本
 
 青龙环境变量（选填，不填则使用下方默认值）：
   BFX_FRR_OFFSET     - FRR 偏移值（%/天），例：-0.001 或 0.002，默认 0
+  BFX_FORCE_LIMIT    - true 时只挂 LIMIT，利率按下单前的 FRR 快照加偏移计算；
+                       false（默认）保留原逻辑：非负偏移使用 FRRDELTAVAR
   BFX_PERIOD         - 挂单天数（2~120），默认 2
   BFX_RESERVE        - 预留资金 USD，默认 0
   BFX_REORDER_AMOUNT_THRESHOLD - 金额变化超过此 USD 金额时重挂，默认 1
@@ -41,6 +43,10 @@ DRY_RUN = False
 API_KEY        = os.environ.get("BFX_API_KEY", "")
 API_SECRET     = os.environ.get("BFX_API_SECRET", "")
 FRR_OFFSET     = float(os.environ.get("BFX_FRR_OFFSET", "0"))
+_force_limit = os.environ.get("BFX_FORCE_LIMIT", "false").strip().lower()
+if _force_limit not in {"true", "1", "yes", "on", "false", "0", "no", "off"}:
+    raise ValueError("BFX_FORCE_LIMIT 配置无效，请填写 true 或 false，已停止执行")
+FORCE_LIMIT = _force_limit in {"true", "1", "yes", "on"}
 PERIOD         = int(os.environ.get("BFX_PERIOD", "2"))
 RESERVE_AMOUNT = float(os.environ.get("BFX_RESERVE", "0"))
 REORDER_AMOUNT_THRESHOLD = float(
@@ -385,11 +391,11 @@ def cancel_all_funding_offers(symbol: str):
 
 def calc_target_rate(use_frr, frr_offset, fixed_rate, current_frr):
     MIN_RATE = 0.000001
-    if use_frr and frr_offset >= 0:
+    if use_frr and not FORCE_LIMIT and frr_offset >= 0:
         offer_type = "FRRDELTAVAR"
         offer_rate = frr_offset / 100
         rate_desc  = f"FRRDELTAVAR 偏移 {frr_offset:+.3f}%/天（服务端浮动）"
-    elif use_frr and frr_offset < 0:
+    elif use_frr:
         offer_type = "LIMIT"
         offer_rate = current_frr + (frr_offset / 100)
         rate_desc  = f"LIMIT {offer_rate*100:.6f}%/天（FRR {current_frr*100:.6f}% {frr_offset:+.3f}%）"
@@ -429,6 +435,8 @@ def needs_reorder(active_offers, target_type, target_rate, target_amount, target
 
 def submit_funding_offer(symbol, amount, period, offer_type, offer_rate, rate_desc):
     """[修复 #5] 提交后验证 notification 业务状态"""
+    if FORCE_LIMIT and offer_type != "LIMIT":
+        raise ValueError("BFX_FORCE_LIMIT 已启用，拒绝提交非 LIMIT 放贷挂单")
     path = "/v2/auth/w/funding/offer/submit"
     body = {
         "type": offer_type, "symbol": symbol,
@@ -472,7 +480,7 @@ def main():
     log("=" * 50)
     log(f"Bitfinex 自动放贷 | {time.strftime('%Y-%m-%d %H:%M:%S')}")
     log(
-        f"币种: {SYMBOL} | FRR模式: {USE_FRR} | 天数: {PERIOD} | "
+        f"币种: {SYMBOL} | FRR模式: {USE_FRR} | 强制LIMIT: {FORCE_LIMIT} | 天数: {PERIOD} | "
         f"预留: {RESERVE_AMOUNT} | 金额重挂阈值: {REORDER_AMOUNT_THRESHOLD} | "
         f"小额转现货: {TRANSFER_SMALL_UNCOMMITTED_TO_EXCHANGE} | "
         f"定投: {DCA_ENABLED} (标的: {DCA_SYMBOL or '未设置'})"
