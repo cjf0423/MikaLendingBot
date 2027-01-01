@@ -8,9 +8,12 @@ Bitfinex 自动放贷脚本
   BFX_API_SECRET     - Bitfinex API Secret
 
 青龙环境变量（选填，不填则使用下方默认值）：
-  BFX_FRR_OFFSET     - FRR 偏移值（%/天），例：-0.001 或 0.002，默认 0
-  BFX_FORCE_LIMIT    - true 时只挂 LIMIT，利率按下单前的 FRR 快照加偏移计算；
-                       false（默认）保留原逻辑：非负偏移使用 FRRDELTAVAR
+  BFX_USE_FRR        - true（默认）按 FRR 加偏移定价；false 按 BFX_FIXED_RATE 挂 LIMIT
+  BFX_FIXED_RATE     - 不使用 FRR 时的固定利率，启用 FRR 则忽略。单位：%/天，
+                       默认 0.018 表示日利率 0.018%，填写数字，不带 % 号
+  BFX_FRR_OFFSET     - FRR 偏移值（%/天），例：-0.001 或 0.002，默认 0；关闭 FRR 则忽略
+  BFX_FORCE_LIMIT    - true 时只挂 LIMIT，启用 FRR 时按 FRR 快照加偏移定价；
+                       false（默认）且启用 FRR 时，非负偏移使用 FRRDELTAVAR
   BFX_PERIOD         - 挂单天数（2~120），默认 2
   BFX_RESERVE        - 预留资金 USD，默认 0
   BFX_REORDER_AMOUNT_THRESHOLD - 金额变化超过此 USD 金额时重挂，默认 1
@@ -22,6 +25,7 @@ Bitfinex 自动放贷脚本
 import hashlib
 import hmac
 import json
+import math
 import os
 import time
 from datetime import datetime
@@ -32,21 +36,39 @@ import requests
 # ===== 脚本内固定配置 =====
 
 SYMBOL = "fUSD"
-USE_FRR = True
-FIXED_RATE = 0.018
 MIN_OFFER_AMOUNT = 150.0
 FRR_CHANGE_THRESHOLD = 0.002
 DRY_RUN = False
 
 # ===== 从青龙环境变量读取 =====
 
+def _env_bool(name: str, default: bool) -> bool:
+    """未设置时沿用默认值；填错时在任何资金操作之前停止。"""
+    value = os.environ.get(name, str(default)).strip().lower()
+    if value in {"true", "1", "yes", "on"}:
+        return True
+    if value in {"false", "0", "no", "off"}:
+        return False
+    raise ValueError(f"{name} 配置无效，请填写 true 或 false，已停止执行")
+
+
+def _daily_pct(name: str, default: str, *, positive: bool = False) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        raise ValueError(f"{name} 请填写日利率数字（不带 % 号）") from None
+    if not math.isfinite(value) or (positive and value <= 0):
+        raise ValueError(f"{name} 必须是有限数值" + ("且大于 0" if positive else ""))
+    return value
+
+
 API_KEY        = os.environ.get("BFX_API_KEY", "")
 API_SECRET     = os.environ.get("BFX_API_SECRET", "")
-FRR_OFFSET     = float(os.environ.get("BFX_FRR_OFFSET", "0"))
-_force_limit = os.environ.get("BFX_FORCE_LIMIT", "false").strip().lower()
-if _force_limit not in {"true", "1", "yes", "on", "false", "0", "no", "off"}:
-    raise ValueError("BFX_FORCE_LIMIT 配置无效，请填写 true 或 false，已停止执行")
-FORCE_LIMIT = _force_limit in {"true", "1", "yes", "on"}
+USE_FRR        = _env_bool("BFX_USE_FRR", True)
+FORCE_LIMIT    = _env_bool("BFX_FORCE_LIMIT", False)
+# 只读取当前模式需要的利率，未启用的配置即使填错也不影响本次执行。
+FRR_OFFSET     = _daily_pct("BFX_FRR_OFFSET", "0") if USE_FRR else 0.0
+FIXED_RATE     = None if USE_FRR else _daily_pct("BFX_FIXED_RATE", "0.018", positive=True)
 PERIOD         = int(os.environ.get("BFX_PERIOD", "2"))
 RESERVE_AMOUNT = float(os.environ.get("BFX_RESERVE", "0"))
 REORDER_AMOUNT_THRESHOLD = float(
