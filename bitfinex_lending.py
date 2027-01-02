@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Bitfinex 自动放贷脚本
-适用于青龙面板定时运行 · LLM V2.1
+适用于青龙面板定时运行 · LLM V2.2
 
 青龙环境变量（必填）：
   BFX_API_KEY        - Bitfinex API Key
@@ -13,7 +13,9 @@ Bitfinex 自动放贷脚本
   BFX_AI_API_KEY     - AI 客户端密钥，非 Bitfinex 密钥；本机部署可用 @local 指向专用文件
   BFX_AI_MODEL       - 模型 ID（AI 模式必填，严格核对接口回报的模型与思考等级）
   BFX_AI_REASONING_EFFORT - none/minimal/low/medium/high（默认）/xhigh/max，需模型支持
-  模式 2 只挂固定 LIMIT，忽略 FRR 设置，不做小额划转/定投；超时或异常不降级。
+  模式 2 按 AI 报价挂固定 LIMIT，忽略 FRR 定价；小额划转和定投仅由本地规则控制。
+  无挂单且不足最低金额，或有单且本轮保留排队时，按开关划转扣除预留后低于金额阈值的余额。
+  模式 2 跳过不足 0.01 USD 的零头、HOLD、异常和重挂轮次。划转回执确认后才可按开关定投。
   命令行 --preview 仅使用公开行情，不访问账户、不发送青龙通知。模式0是实盘旧策略，不是暂停！
   BFX_USE_FRR        - true（默认）按 FRR 加偏移定价；false 按 BFX_FIXED_RATE 挂 LIMIT
   BFX_FIXED_RATE     - 日利率百分数，不带 % 号。原策略关闭 FRR 时为固定价（默认 0.018）。
@@ -105,6 +107,11 @@ DCA_ENABLED = (
     == "true"
 )
 DCA_SYMBOL = os.environ.get("BFX_DCA_SYMBOL", "").strip().upper()
+# 模式 2 的独立本地资金规则；在写入前和青龙最新导出逐项核对。
+_CASH_NAMES = ('BFX_TRANSFER_SMALL_UNCOMMITTED_TO_EXCHANGE','BFX_DCA_ENABLED',
+               'BFX_DCA_SYMBOL','BFX_REORDER_AMOUNT_THRESHOLD','BFX_RESERVE','BFX_PERIOD')
+_CASH_CONFIG = {k:os.environ.get(k) for k in _CASH_NAMES} if MODE=='2' else {}
+_CASH_MIN = Decimal('0.01')  # 本脚本忽略美元零头的策略，不是交易所公布的最低金额
 
 # ===== 配置区结束 =====
 
@@ -310,6 +317,15 @@ def bfx_auth_headers_for_json(path: str, body_json: str) -> dict:
         elif path not in ('/v2/auth/r/funding/offers/'+SYMBOL,'/v2/auth/r/wallets',
                          '/v2/auth/r/funding/credits/'+SYMBOL):
             raise StopAI('非授权读取路径')
+    return _sign_checked_request(path,body_json)
+
+
+def _sign_checked_request(path,body_json):
+    # 此函数只处理已通过相应路径校验的请求。公共 AI 入口永不接受划转或现货交易。
+    if PREVIEW or (DRY_RUN and path.startswith('/v2/auth/w/')):
+        raise RuntimeError('预览/模拟禁止该请求')
+    if _AI_PHASE and path.startswith('/v2/auth/w/'):
+        raise StopAI('禁止分析阶段写入')
     nonce = str(int(time.time() * 1000000))
     sig_payload = f"/api{path}{nonce}{body_json}"
     signature = hmac.new(
@@ -358,7 +374,7 @@ def format_transfer_amount(amount: Decimal) -> Decimal:
     return amount.quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
 
 
-def transfer_funding_to_exchange(currency: str, amount: Decimal):
+def transfer_funding_to_exchange(currency: str, amount: Decimal, *, _local_sign=None):
     """将 funding 钱包中的可用资金划转到 exchange（现货）钱包。"""
     amount = format_transfer_amount(amount)
     if amount <= 0:
@@ -372,10 +388,13 @@ def transfer_funding_to_exchange(currency: str, amount: Decimal):
         "amount": format(amount, "f"),
     }
     body_json = json.dumps(body)
-    headers = bfx_auth_headers_for_json(path, body_json)
+    headers = (bfx_auth_headers_for_json(path, body_json) if _local_sign is None
+               else _local_sign(path,body_json))
     resp = requests.post(
-        f"{API_BASE}{path}", headers=headers, data=body_json, timeout=10
+        f"{API_BASE}{path}", headers=headers, data=body_json, timeout=10, allow_redirects=False
     )
+    if _local_sign is not None and resp.status_code!=200:
+        raise StopAI('小额划转未获确认，请核对钱包；本轮不定投、不重试')
     # [修复 #6] HTTP 非 2xx 时安全记录响应正文后重新抛出，不重试
     try:
         resp.raise_for_status()
@@ -409,10 +428,10 @@ def transfer_funding_to_exchange(currency: str, amount: Decimal):
     log(f"[划转] 已从 funding 转入现货账户: {amount:.8f} {currency}")
 
 
-def dca_market_buy(target_crypto: str, usd_amount: Decimal):
+def dca_market_buy(target_crypto: str, usd_amount: Decimal, *, _local_sign=None):
     """
     定投：在现货账户（Exchange）按市价买入指定币种。
-    只花费划转出的 usd_amount，不影响现货账户原有的资金。
+    以本次已确认划转金额估算市价买入数量；成交价和手续费会随行情变化。
     如果金额太小低于交易所最小交易量，捕获并友好跳过。
     """
     if not DCA_ENABLED:
@@ -434,21 +453,22 @@ def dca_market_buy(target_crypto: str, usd_amount: Decimal):
     # 1. 查询当前市价以计算买入数量
     try:
         url = f"https://api-pub.bitfinex.com/v2/ticker/{pair}"
-        resp = requests.get(url, timeout=10)
+        resp = requests.get(url, timeout=10, allow_redirects=False)
         resp.raise_for_status()
+        if resp.status_code!=200:raise ValueError('ticker HTTP')
         ticker = resp.json()
         if not isinstance(ticker, list) or len(ticker) < 7:
             log(f"[定投警告] {pair} 行情数据格式异常 (长度={len(ticker) if isinstance(ticker, list) else 'N/A'})，跳过本次定投")
             return
         # ticker 结构: [BID, BID_SIZE, ASK, ASK_SIZE, DAILY_CHANGE, DAILY_CHANGE_RELATIVE, LAST_PRICE, ...]
         ask_price = float(ticker[2])  # 用卖一价估算买入数量
-        if ask_price <= 0:
+        if ask_price <= 0 and _local_sign is None:
             ask_price = float(ticker[6])  # 降级到最新成交价
     except Exception as e:
         log(f"[定投警告] 获取 {pair} 行情失败，跳过本次定投: {e}")
         return
 
-    if ask_price <= 0:
+    if not math.isfinite(ask_price) or ask_price <= 0:
         log(f"[定投警告] 价格异常 ({ask_price})，跳过本次定投")
         return
 
@@ -472,11 +492,12 @@ def dca_market_buy(target_crypto: str, usd_amount: Decimal):
         "amount": format(crypto_amount, "f"),  # 正数表示买入
     }
     body_json = json.dumps(body)
-    headers = bfx_auth_headers_for_json(path, body_json)
+    headers = (bfx_auth_headers_for_json(path, body_json) if _local_sign is None
+               else _local_sign(path,body_json,Decimal(str(ask_price))))
 
     try:
         resp = requests.post(
-            f"{API_BASE}{path}", headers=headers, data=body_json, timeout=10
+            f"{API_BASE}{path}", headers=headers, data=body_json, timeout=10, allow_redirects=False
         )
         # 即使返回 4xx/500，也解析正文以防是业务拒绝（如 minimum order size）
         result = None
@@ -502,7 +523,7 @@ def dca_market_buy(target_crypto: str, usd_amount: Decimal):
             status = notif[6]
             text = notif[7] if len(notif) > 7 else ""
             if status == "SUCCESS":
-                log(f"[定投成功] 已成功市价买入 {crypto_amount:.8f} {target_crypto} ✅")
+                log(f"[定投] 市价买单已提交 {crypto_amount:.8f} {target_crypto}，实际成交以交易所为准")
             else:
                 log(f"[定投跳过] 下单被交易所拒绝 ({status}: {text})，可能是金额太小低于最小限额")
         else:
@@ -1183,7 +1204,7 @@ def _execution_allowed():
     path=Path('/ql/shell/preload/env.sh')
     if path.is_file():
         import shlex
-        wanted=('BFX_AI_MODE','BFX_AI_MODEL','BFX_AI_REASONING_EFFORT','BFX_AI_BASE_URL','BFX_AI_API_KEY','BFX_PERIOD','BFX_RESERVE','BFX_FIXED_RATE')
+        wanted=('BFX_AI_MODE','BFX_AI_MODEL','BFX_AI_REASONING_EFFORT','BFX_AI_BASE_URL','BFX_AI_API_KEY','BFX_FIXED_RATE')+_CASH_NAMES
         snapshot={}
         for line in path.read_text().splitlines():
             if any(line.startswith('export '+k+'=') for k in wanted):
@@ -1197,6 +1218,89 @@ def _balance():
     x=get_explicit_funding_available_balance('USD')
     check(x is not None and x.is_finite() and x>=0 and math.isfinite(RESERVE_AMOUNT) and RESERVE_AMOUNT>=0,'没有明确可用余额或预留无效')
     return x-Decimal(str(RESERVE_AMOUNT))
+
+
+def _small_cash_amount(before,has_offer):
+    """只使用 Funding 明确可用额减预留，不把挂单、已借出资金或现货余额当成零钱。"""
+    if not TRANSFER_SMALL_UNCOMMITTED_TO_EXCHANGE:return None
+    check(isinstance(before,Decimal) and before.is_finite(),'可用余额无效，禁止划转')
+    threshold=Decimal(str(REORDER_AMOUNT_THRESHOLD))
+    check(threshold.is_finite() and threshold>=0,'金额阈值无效，禁止划转')
+    if not _CASH_MIN<=before<threshold:return None
+    if not has_offer and before>=Decimal(str(MIN_OFFER_AMOUNT)):return None
+    return format_transfer_amount(before)
+
+
+def _cash_guard():
+    # 此校验独立于 AI 给出的任何信息。模式、开关、预留、阈值或标的变化时禁止签名。
+    check(MODE=='2' and not _AI_PHASE and not DRY_RUN and not PREVIEW and SYMBOL=='fUSD',
+          '当前阶段禁止资金管理')
+    _execution_allowed()
+    check(_CASH_CONFIG=={k:os.environ.get(k) for k in _CASH_NAMES},'资金设置已变化，等下一轮')
+    check(TRANSFER_SMALL_UNCOMMITTED_TO_EXCHANGE and
+          (_CASH_CONFIG['BFX_TRANSFER_SMALL_UNCOMMITTED_TO_EXCHANGE'] or '').strip().lower()=='true',
+          '未开启小额划转')
+    check(DCA_ENABLED==((_CASH_CONFIG['BFX_DCA_ENABLED'] or '').strip().lower()=='true') and
+          DCA_SYMBOL==(_CASH_CONFIG['BFX_DCA_SYMBOL'] or '').strip().upper(),'定投设置不一致')
+    check(math.isfinite(RESERVE_AMOUNT) and RESERVE_AMOUNT>=0 and
+          Decimal(str(RESERVE_AMOUNT))==Decimal(_CASH_CONFIG['BFX_RESERVE'] or '0') and
+          Decimal(str(REORDER_AMOUNT_THRESHOLD))==Decimal(_CASH_CONFIG['BFX_REORDER_AMOUNT_THRESHOLD'] or '1'),
+          '预留或金额阈值不一致')
+
+
+def _settle_small_balance(snapshot,before):
+    """只在调度锁内由本地代码调用。传入交易所快照，不接收模型的报价、理由、金额或币种。"""
+    if MODE!='2' or PREVIEW or DRY_RUN or _AI_PHASE or not TRANSFER_SMALL_UNCOMMITTED_TO_EXCHANGE:return
+    current=_offer_snapshot(snapshot)
+    amount=_small_cash_amount(before,current is not None)
+    if amount is None:
+        if before>0:
+            if before<_CASH_MIN:log('[划转] 不足 0.01 USD 的零头留在放贷钱包')
+            else:log('[划转] 不符合小额划转条件，资金留在放贷钱包')
+        return
+    _cash_guard()
+    check(get_active_offers(SYMBOL)==snapshot and _balance()==before,
+          '小额划转前挂单或可用余额已变化，保留资金等下一轮')
+    # 仅本次核实的请求可以签一次。AI 的通用签名器和 _ai_post 仍拒绝这两个端点。
+    phase='transfer'
+    def sign_once(path,raw,price=None):
+        nonlocal phase
+        _cash_guard()
+        check(_small_cash_amount(before,current is not None)==amount,'划转额度检查失败')
+        if phase=='transfer':
+            expected={'from':'funding','to':'exchange','currency':'USD','amount':format(amount,'f')}
+            check(path=='/v2/auth/w/transfer' and price is None and raw==json.dumps(expected),
+                  '只允许本次指定金额从 Funding 转入现货')
+        elif phase=='buy':
+            check(DCA_ENABLED and re.fullmatch(r'[A-Z0-9]{2,10}',DCA_SYMBOL) and DCA_SYMBOL!='USD' and
+                  isinstance(price,Decimal) and price.is_finite() and price>0,'定投标的或价格无效')
+            qty=format_transfer_amount(amount*Decimal('0.995')/price)
+            expected={'type':'EXCHANGE MARKET','symbol':'t'+DCA_SYMBOL+'USD','amount':format(qty,'f')}
+            check(path=='/v2/auth/w/order/submit' and qty>0 and raw==json.dumps(expected),
+                  '定投必须按本次已确认划转金额和指定币种计算')
+        else:
+            raise StopAI('禁止重复提交资金请求')
+        phase='used'
+        return _sign_checked_request(path,raw)
+
+    try:
+        try:
+            transfer_funding_to_exchange('USD',amount,_local_sign=sign_once)
+        except StopAI:raise
+        except Exception:
+            raise StopAI('小额划转未确认，请核对钱包；不定投、不重试') from None
+        check(phase=='used','未确认划转流程，禁止定投')
+        if not DCA_ENABLED:return
+        if not re.fullmatch(r'[A-Z0-9]{2,10}',DCA_SYMBOL) or DCA_SYMBOL=='USD':
+            log('[定投跳过] 未配置有效的定投币种，已划转金额留在现货');return
+        # 原划转函数已经核对 SUCCESS、来源、去向、币种和实际金额；仅此后开放一次买入。
+        _cash_guard()
+        phase='buy'
+        try:dca_market_buy(DCA_SYMBOL,amount,_local_sign=sign_once)
+        except StopAI:raise
+        except Exception:raise StopAI('划转已确认，定投结果未确认，请核对现货订单，不重试') from None
+    finally:
+        phase='closed'
 
 
 def _ai_post(path,body):
@@ -1236,8 +1340,12 @@ def apply_ai(act,rate,snapshot,before,mkt,deadline):
     check(math.isfinite(REORDER_AMOUNT_THRESHOLD) and REORDER_AMOUNT_THRESHOLD>=0,'重挂金额阈值无效')
     # 与原脚本一致：可放贷金额变化超过阈值时并入现有挂单，不受 24 小时保留规则限制。
     resize=current is not None and abs(before)>Decimal(str(REORDER_AMOUNT_THRESHOLD))
-    if act=='HOLD' or (act=='KEEP' and not resize):
-        log('[执行] 不调整，保留现状');return
+    if act=='HOLD':
+        log('[执行] 暂停本轮操作，保留现状');return
+    if act=='KEEP' and not resize:
+        log('[执行] 保留现有挂单')
+        if current:return 'unchanged'
+        return
     if act=='KEEP':
         original=(Decimal(str(snapshot[0][14]))*100).quantize(Decimal('.0001'),rounding=ROUND_DOWN)
         rate=max(original,_ai_floor())
@@ -1251,10 +1359,10 @@ def apply_ai(act,rate,snapshot,before,mkt,deadline):
         if not resize:
             # 24 小时保护只针对 AI 自己挂的单；原策略或手动挂的单可立即接管。
             if _placed_by_ai(row[0]) and time.time()-row[2]/1000<24*3600:
-                log('[执行] AI 挂单尚未满 24 小时，保留排队位置');return
+                log('[执行] AI 挂单尚未满 24 小时，保留排队位置');return 'unchanged'
             gap=abs(Decimal(str(row[14]))*100-rate)
             if gap<=Decimal(str(FRR_CHANGE_THRESHOLD)):
-                log(f'[执行] 保底后与在挂单相差 {gap:.8f} 个百分点，未超过 {FRR_CHANGE_THRESHOLD}，保留排队位置');return
+                log(f'[执行] 保底后与在挂单相差 {gap:.8f} 个百分点，未超过 {FRR_CHANGE_THRESHOLD}，保留排队位置');return 'unchanged'
     if total<Decimal(str(MIN_OFFER_AMOUNT)):
         log('[执行] 扣除预留后金额不足，不撤单、不转账');return
     _body(total,rate)
@@ -1283,20 +1391,25 @@ def llm_run():
     label='仅分析' if readonly else '执行模式'
     if not readonly:_execution_allowed()
     floor=_ai_floor()
-    cfg=llm_config();log(f'Bitfinex AI V2.1 · {label} | {SYMBOL} {PERIOD} 天 | {cfg[1]} / {cfg[2]}')
+    cfg=llm_config();log(f'Bitfinex AI V2.2 · {label} | {SYMBOL} {PERIOD} 天 | {cfg[1]} / {cfg[2]}')
     log(f'[保底] BFX_FIXED_RATE = {floor:.4f}%/天，仅适用于 AI 报价，不单独触发撤单')
     snapshot=[];before=None;current=None
     # --preview 与仅分析完全不要求交易私钥。正常分析若配置了私钥，只读单笔当前报价/等待时长。
     if not readonly:
         # 没有挂单也没有可挂资金时，不采集行情、不调用模型。
         try:
-            empty=_offer_snapshot(get_active_offers(SYMBOL)) is None and _balance()<Decimal(str(MIN_OFFER_AMOUNT))
+            initial=get_active_offers(SYMBOL)
+            no_offer=_offer_snapshot(initial) is None
+            net=_balance() if no_offer else None
+            empty=no_offer and net<Decimal(str(MIN_OFFER_AMOUNT))
         except StopAI:
             raise
         except Exception:
             raise StopAI('挂单或可用金额无法确认，本轮不交易') from None
         if empty:
-            log('[跳过] 没有挂单，可放贷金额低于最低限额，本轮不调用 AI');return
+            log('[跳过] 没有挂单，可放贷金额低于最低限额，本轮不调用 AI')
+            _settle_small_balance(initial,net)
+            return
     data=market(); deadline=time.monotonic()+300
     if 'frr_pct_day' in data:
         try:log(_notice_frr(data['frr_pct_day']))
@@ -1327,7 +1440,9 @@ def llm_run():
         log('[提示] 现有挂单低于保底，无新报价时不主动撤单；如有回款触发合并，重挂仍须保底')
     if readonly:
         log('[仅预览] 未访问账户，未做任何操作' if PREVIEW else '[仅分析] 以上 AI 建议不执行，原策略照常运行');return
-    apply_ai(act,rate,snapshot,before,data,deadline)
+    outcome=apply_ai(act,rate,snapshot,before,data,deadline)
+    if outcome=='unchanged':
+        _settle_small_balance(snapshot,before)
 
 
 def dispatch():
